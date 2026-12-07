@@ -14,6 +14,8 @@ declare class RelaySshModule extends NativeModule<RelaySshModuleEvents> {
   disconnect(sessionId: string): Promise<void>;
   generateKey(comment: string): Promise<GeneratedKey>;
   inspectKey(privateKey: string, passphrase: string | null): Promise<KeyInfo>;
+  /** Android only: creates a FIDO key on the YubiKey plugged in over USB (progress: onSecurityKey, sessionId "generate"). */
+  generateSecurityKey(comment: string, pin: string | null): Promise<GeneratedKey & { type: string }>;
 }
 
 // Implemented on Android (sshj) and iOS (SwiftNIO SSH); null on web and in Expo Go so the app still boots.

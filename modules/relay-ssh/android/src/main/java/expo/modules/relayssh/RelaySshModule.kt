@@ -286,6 +286,23 @@ class RelaySshModule : Module() {
       }
     }
 
+    // Creates a key on the YubiKey plugged in over USB (like `ssh-keygen -t ed25519-sk`).
+    // Progress is reported through onSecurityKey with sessionId "generate".
+    AsyncFunction("generateSecurityKey") Coroutine { comment: String, pin: String? ->
+      withContext(Dispatchers.IO) {
+        val context = appContext.reactContext ?: throw SshError("SSH", "Contexte Android indisponible")
+        val g = generateSecurityKey(context, comment, pin, 60_000L) { state ->
+          sendEvent("onSecurityKey", mapOf("sessionId" to "generate", "state" to state))
+        }
+        mapOf(
+          "type" to g.type,
+          "privateKey" to g.privateKey,
+          "publicKey" to g.publicKey,
+          "fingerprint" to sha256Fingerprint(g.publicBlob),
+        )
+      }
+    }
+
     // Validates an imported private key and returns its public half.
     AsyncFunction("inspectKey") Coroutine { privateKey: String, passphrase: String? ->
       withContext(Dispatchers.Default) {

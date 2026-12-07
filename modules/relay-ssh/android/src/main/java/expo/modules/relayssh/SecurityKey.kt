@@ -8,7 +8,11 @@ import com.yubico.yubikit.android.transport.usb.UsbConfiguration
 import com.yubico.yubikit.core.application.CommandState
 import com.yubico.yubikit.core.fido.CtapException
 import com.yubico.yubikit.core.fido.FidoConnection
+import com.yubico.yubikit.fido.ctap.ClientPin
 import com.yubico.yubikit.fido.ctap.Ctap2Session
+import com.yubico.yubikit.fido.ctap.PinUvAuthProtocolV1
+import com.yubico.yubikit.fido.ctap.PinUvAuthProtocolV2
+import com.yubico.yubikit.fido.webauthn.AuthenticatorData
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.Message
 import net.schmizz.sshj.common.SSHPacket
@@ -16,7 +20,9 @@ import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.method.AbstractAuthMethod
 import org.bouncycastle.asn1.ASN1Integer
 import org.bouncycastle.asn1.ASN1Sequence
+import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -120,48 +126,17 @@ fun signWithSecurityKey(context: Context, key: SkKey, message: ByteArray, timeou
     throw SshError("UNSUPPORTED", "Cette clé exige le code PIN de la YubiKey (créée avec -O verify-required), ce n’est pas encore pris en charge.")
   }
   val clientDataHash = MessageDigest.getInstance("SHA-256").digest(message)
-  val result = CompletableFuture<Ctap2Session.AssertionData>()
-  val state = CommandState()
-  val manager = YubiKitManager(context)
-  status("insert")
-  manager.startUsbDiscovery(UsbConfiguration()) { device ->
-    if (result.isDone) return@startUsbDiscovery
-    device.requestConnection(FidoConnection::class.java) { conn ->
-      try {
-        val session = Ctap2Session(conn.value)
-        status("touch")
-        val assertions = session.getAssertions(
-          key.application,
-          clientDataHash,
-          listOf(mapOf("type" to "public-key", "id" to key.keyHandle)),
-          null,
-          mapOf("up" to (key.flags and FLAG_USER_PRESENCE != 0)),
-          null,
-          null,
-          state,
-        )
-        result.complete(assertions.first())
-      } catch (e: Throwable) {
-        result.completeExceptionally(e)
-      }
-    }
-  }
-
-  val assertion = try {
-    result.get(timeoutMs, TimeUnit.MILLISECONDS)
-  } catch (e: TimeoutException) {
-    state.cancel()
-    throw SshError("TIMEOUT", "YubiKey non détectée ou non touchée à temps.")
-  } catch (e: ExecutionException) {
-    val cause = e.cause ?: e
-    throw when {
-      cause is CtapException && cause.ctapError == CtapException.ERR_NO_CREDENTIALS ->
-        SshError("AUTH_FAILED", "Cette YubiKey ne correspond pas à la clé enregistrée.", cause)
-      else -> SshError("SSH", "Erreur YubiKey : ${cause.message ?: cause.javaClass.simpleName}", cause)
-    }
-  } finally {
-    manager.stopUsbDiscovery()
-    status("done")
+  val assertion = withYubiKey(context, timeoutMs, status) { session, state ->
+    session.getAssertions(
+      key.application,
+      clientDataHash,
+      listOf(mapOf("type" to "public-key", "id" to key.keyHandle)),
+      null,
+      mapOf("up" to (key.flags and FLAG_USER_PRESENCE != 0)),
+      null,
+      null,
+      state,
+    ).first()
   }
 
   // authenticatorData = rpIdHash (32) | flags (1) | signCount (4, big-endian) | …
@@ -186,6 +161,137 @@ fun signWithSecurityKey(context: Context, key: SkKey, message: ByteArray, timeou
     .putByte(flags)
     .putUInt32(counter)
     .compactData
+}
+
+/**
+ * Waits for a YubiKey over USB, runs [block] on its FIDO2 session and maps the usual failures to SshError.
+ * [status] gets "insert" (waiting for the key), "touch" (key found, waiting for the touch) then "done".
+ */
+private fun <T> withYubiKey(context: Context, timeoutMs: Long, status: SkStatus, block: (Ctap2Session, CommandState) -> T): T {
+  val result = CompletableFuture<T>()
+  val state = CommandState()
+  val manager = YubiKitManager(context)
+  status("insert")
+  manager.startUsbDiscovery(UsbConfiguration()) { device ->
+    if (result.isDone) return@startUsbDiscovery
+    device.requestConnection(FidoConnection::class.java) { conn ->
+      try {
+        val session = Ctap2Session(conn.value)
+        status("touch")
+        result.complete(block(session, state))
+      } catch (e: Throwable) {
+        result.completeExceptionally(e)
+      }
+    }
+  }
+  try {
+    return result.get(timeoutMs, TimeUnit.MILLISECONDS)
+  } catch (e: TimeoutException) {
+    state.cancel()
+    throw SshError("TIMEOUT", "YubiKey non détectée ou non touchée à temps.")
+  } catch (e: ExecutionException) {
+    val cause = e.cause ?: e
+    if (cause is SshError) throw cause
+    throw when ((cause as? CtapException)?.ctapError) {
+      CtapException.ERR_NO_CREDENTIALS -> SshError("AUTH_FAILED", "Cette YubiKey ne correspond pas à la clé enregistrée.", cause)
+      CtapException.ERR_PUAT_REQUIRED -> SshError("PIN_REQUIRED", "Cette YubiKey demande son code PIN.", cause)
+      CtapException.ERR_PIN_INVALID -> SshError("PIN_INVALID", "Code PIN de la YubiKey incorrect.", cause)
+      CtapException.ERR_PIN_BLOCKED, CtapException.ERR_PIN_AUTH_BLOCKED ->
+        SshError("PIN_BLOCKED", "Code PIN bloqué : débranche et rebranche la YubiKey (ou réinitialise-la si le PIN est bloqué définitivement).", cause)
+      CtapException.ERR_OPERATION_DENIED, CtapException.ERR_ACTION_TIMEOUT, CtapException.ERR_USER_ACTION_TIMEOUT ->
+        SshError("TIMEOUT", "YubiKey non touchée à temps.", cause)
+      else -> SshError("SSH", "Erreur YubiKey : ${cause.message ?: cause.javaClass.simpleName}", cause)
+    }
+  } finally {
+    manager.stopUsbDiscovery()
+    status("done")
+  }
+}
+
+private const val SSH_APPLICATION = "ssh:"
+private const val COSE_EDDSA = -8
+private const val COSE_ES256 = -7
+
+class GeneratedSkKey(val type: String, val privateKey: String, val publicKey: String, val publicBlob: ByteArray)
+
+/**
+ * Creates a new FIDO credential on the YubiKey, like `ssh-keygen -t ed25519-sk` (falls back to ecdsa-sk on
+ * keys without Ed25519), and returns it as an OpenSSH sk private key file (which only holds the key handle).
+ * [pin] is needed only when the YubiKey has a PIN and refuses to create a credential without it.
+ */
+fun generateSecurityKey(context: Context, comment: String, pin: String?, timeoutMs: Long, status: SkStatus): GeneratedSkKey {
+  val clientDataHash = ByteArray(32).also { SecureRandom().nextBytes(it) }
+  val cred = withYubiKey(context, timeoutMs, status) { session, state ->
+    var pinUvAuthParam: ByteArray? = null
+    var pinUvAuthProtocol: Int? = null
+    if (!pin.isNullOrEmpty()) {
+      val info = session.info
+      if (info.options["clientPin"] != true) throw SshError("PIN_NOT_SET", "Cette YubiKey n’a pas de code PIN : laisse le champ vide.")
+      val protocol = if (info.pinUvAuthProtocols.contains(2)) PinUvAuthProtocolV2() else PinUvAuthProtocolV1()
+      val clientPin = ClientPin(session, protocol)
+      val token = clientPin.getPinToken(pin.toCharArray(), ClientPin.PIN_PERMISSION_MC, SSH_APPLICATION)
+      pinUvAuthParam = protocol.authenticate(token, clientDataHash)
+      pinUvAuthProtocol = protocol.version
+    }
+    session.makeCredential(
+      clientDataHash,
+      mapOf("id" to SSH_APPLICATION, "name" to SSH_APPLICATION),
+      mapOf("id" to ByteArray(32), "name" to "openssh", "displayName" to "openssh"),
+      listOf(mapOf("type" to "public-key", "alg" to COSE_EDDSA), mapOf("type" to "public-key", "alg" to COSE_ES256)),
+      null,
+      null,
+      mapOf("rk" to false),
+      pinUvAuthParam,
+      pinUvAuthProtocol,
+      null,
+      state,
+    )
+  }
+
+  val attested = AuthenticatorData.parseFrom(ByteBuffer.wrap(cred.authenticatorData)).attestedCredentialData
+    ?: throw SshError("SSH", "La YubiKey n’a pas renvoyé de clé")
+  val cose = attested.cosePublicKey
+  val keyHandle = attested.credentialId
+  // Public part, in the order PROTOCOL.u2f puts it in both the public blob and the private section.
+  val (type, keyFields) = when ((cose[3] as Number).toInt()) {
+    COSE_EDDSA -> SK_ED25519 to Buffer.PlainBuffer().putBytes(cose[-2] as ByteArray)
+    COSE_ES256 -> SK_ECDSA to Buffer.PlainBuffer()
+      .putString("nistp256")
+      .putBytes(byteArrayOf(0x04) + (cose[-2] as ByteArray) + (cose[-3] as ByteArray))
+    else -> throw SshError("BAD_KEY", "Algorithme de la YubiKey non pris en charge (${cose[3]})")
+  }
+  val publicBlob = Buffer.PlainBuffer().putString(type).putRawBytes(keyFields.compactData).putString(SSH_APPLICATION).compactData
+
+  val check = SecureRandom().nextInt()
+  val section = Buffer.PlainBuffer()
+    .putUInt32(check.toLong() and 0xffffffffL)
+    .putUInt32(check.toLong() and 0xffffffffL)
+    .putString(type)
+    .putRawBytes(keyFields.compactData)
+    .putString(SSH_APPLICATION)
+    .putByte(FLAG_USER_PRESENCE.toByte())
+    .putBytes(keyHandle)
+    .putString("") // reserved
+    .putString(comment)
+  var pad = 1
+  while (section.available() % 8 != 0) section.putByte((pad++).toByte())
+
+  val file = Buffer.PlainBuffer()
+    .putRawBytes("openssh-key-v1\u0000".toByteArray())
+    .putString("none")
+    .putString("none")
+    .putString("")
+    .putUInt32(1)
+    .putBytes(publicBlob)
+    .putBytes(section.compactData)
+    .compactData
+  val body = Base64.encodeToString(file, Base64.NO_WRAP).chunked(70).joinToString("\n")
+  return GeneratedSkKey(
+    type,
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n$body\n-----END OPENSSH PRIVATE KEY-----\n",
+    "$type ${Base64.encodeToString(publicBlob, Base64.NO_WRAP)} $comment",
+    publicBlob,
+  )
 }
 
 /** `publickey` authentication whose signature comes from the YubiKey. Sends the signed request directly. */

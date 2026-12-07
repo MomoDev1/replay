@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { Alert, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { Card, Mono, s, SectionLabel, Segmented } from '@/components/ui';
+import { Button, Card, Mono, s, SectionLabel, Segmented } from '@/components/ui';
 import { asSshError } from '@/lib/ssh';
 import type { SshKey } from '@/lib/types';
 import { useServers } from '@/store/servers';
@@ -106,6 +106,11 @@ export default function Settings() {
             <Pressable onPress={() => router.push('/key/import')} style={{ flex: 1, padding: 12, alignItems: 'center' }}>
               <Text style={{ color: C.accent, fontWeight: '600' }}>Importer…</Text>
             </Pressable>
+            {Platform.OS === 'android' && (
+              <Pressable onPress={() => router.push('/key/yubikey')} style={{ flex: 1, padding: 12, alignItems: 'center' }}>
+                <Text style={{ color: C.orange, fontWeight: '600' }}>+ YubiKey</Text>
+              </Pressable>
+            )}
           </View>
         </Card>
 
@@ -114,12 +119,9 @@ export default function Settings() {
           {Platform.OS === 'android' ? (
             <>
               <Text style={{ color: C.text }}>Connexion SSH avec une YubiKey branchée en USB-C</Text>
-              <Text style={[s.muted, { fontSize: 12 }]}>1. Sur ton ordinateur, crée la clé avec la YubiKey branchée :</Text>
-              <Mono selectable style={{ fontSize: 11, color: C.muted }}>ssh-keygen -t ed25519-sk</Mono>
-              <Text style={[s.muted, { fontSize: 12 }]}>2. Ajoute la clé publique (.pub) dans ~/.ssh/authorized_keys du serveur.</Text>
-              <Text style={[s.muted, { fontSize: 12 }]}>3. Importe le fichier id_ed25519_sk ici (Importer… ci-dessus) et choisis-le comme clé du serveur.</Text>
-              <Text style={[s.muted, { fontSize: 12 }]}>4. À la connexion, branche la YubiKey et touche-la quand elle clignote.</Text>
-              <Text style={[s.muted, { fontSize: 11, color: C.dim }]}>Pas encore pris en charge : NFC, code PIN (-O verify-required).</Text>
+              <Text style={[s.muted, { fontSize: 12 }]}>Branche ta YubiKey et crée une clé directement dessus : la clé privée ne quitte jamais la YubiKey.</Text>
+              <Button title="Créer une clé sur la YubiKey" icon={<KeyRound size={16} color={C.text} />} variant="ghost" onPress={() => router.push('/key/yubikey')} />
+              <Text style={[s.muted, { fontSize: 11, color: C.dim }]}>Tu peux aussi importer un fichier id_ed25519_sk créé avec ssh-keygen. Pas encore pris en charge : NFC.</Text>
             </>
           ) : (
             <Text style={s.muted}>Les clés YubiKey (ed25519-sk) ne sont prises en charge que sur Android pour l’instant.</Text>

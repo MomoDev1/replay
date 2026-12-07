@@ -16,6 +16,8 @@ type Store = {
   setStatus: (id: string, status: ServerStatus, error?: string | null) => Promise<void>;
   generateKey: (name: string) => Promise<SshKey>;
   importKey: (name: string, privateKey: string, passphrase?: string) => Promise<SshKey>;
+  /** Android only: creates the key on the YubiKey plugged in over USB. */
+  generateSecurityKey: (name: string, pin?: string) => Promise<SshKey>;
   deleteKey: (id: string) => Promise<void>;
 };
 
@@ -88,6 +90,13 @@ export function ServersProvider({ children }: { children: ReactNode }) {
       async generateKey(name) {
         const g = await ssh().generateKey(`${name}@relay`);
         const key = await insertKey(name, 'ssh-ed25519', g.fingerprint, g.publicKey);
+        await setPrivateKey(key.id, g.privateKey);
+        await reload();
+        return key;
+      },
+      async generateSecurityKey(name, pin) {
+        const g = await ssh().generateSecurityKey(`${name}@relay`, pin || null);
+        const key = await insertKey(name, g.type, g.fingerprint, g.publicKey);
         await setPrivateKey(key.id, g.privateKey);
         await reload();
         return key;
