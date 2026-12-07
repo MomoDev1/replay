@@ -25,4 +25,6 @@ dependencies {
   // YubiKey over USB (FIDO2 / CTAP2) for sk-ssh-ed25519 / sk-ecdsa keys.
   implementation 'com.yubico.yubikit:android:3.3.0'
   implementation 'com.yubico.yubikit:fido:3.3.0'
+
+  testImplementation 'junit:junit:4.13.2'
 }

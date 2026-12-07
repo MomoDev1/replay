@@ -71,7 +71,8 @@
     "web": "expo start --web",
     "lint": "expo lint",
     "typecheck": "tsc --noEmit",
-    "release:preprod": "scripts/release-preprod.sh"
+    "release:preprod": "scripts/release-preprod.sh",
+    "test:android": "cd android && ./gradlew :relay-ssh:testDebugUnitTest"
   },
   "private": true
 }

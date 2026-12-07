@@ -1,7 +1,6 @@
 package expo.modules.relayssh
 
 import android.content.Context
-import android.util.Base64
 import com.hierynomus.sshj.userauth.keyprovider.bcrypt.BCrypt
 import com.yubico.yubikit.android.YubiKitManager
 import com.yubico.yubikit.android.transport.usb.UsbConfiguration
@@ -20,6 +19,7 @@ import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.method.AbstractAuthMethod
 import org.bouncycastle.asn1.ASN1Integer
 import org.bouncycastle.asn1.ASN1Sequence
+import org.bouncycastle.util.encoders.Base64
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -35,8 +35,8 @@ import javax.crypto.spec.SecretKeySpec
 // only the credential id ("key handle") the YubiKey needs to rebuild the real key and sign with it.
 // Format: PROTOCOL.u2f in the OpenSSH sources.
 
-private const val SK_ED25519 = "sk-ssh-ed25519@openssh.com"
-private const val SK_ECDSA = "sk-ecdsa-sha2-nistp256@openssh.com"
+internal const val SK_ED25519 = "sk-ssh-ed25519@openssh.com"
+internal const val SK_ECDSA = "sk-ecdsa-sha2-nistp256@openssh.com"
 private const val FLAG_USER_PRESENCE = 0x01
 private const val FLAG_USER_VERIFICATION = 0x04
 
@@ -52,7 +52,7 @@ class SkKey(
 private fun openSshPublicType(pem: String): Pair<Buffer.PlainBuffer, String>? {
   val body = Regex("-----BEGIN OPENSSH PRIVATE KEY-----([\\s\\S]*?)-----END OPENSSH PRIVATE KEY-----").find(pem)?.groupValues?.get(1)
     ?: return null
-  val data = runCatching { Base64.decode(body.replace(Regex("\\s"), ""), Base64.DEFAULT) }.getOrNull() ?: return null
+  val data = runCatching { Base64.decode(body.replace(Regex("\\s"), "")) }.getOrNull() ?: return null
   val magic = "openssh-key-v1\u0000".toByteArray()
   if (data.size < magic.size || !data.copyOfRange(0, magic.size).contentEquals(magic)) return null
   val buf = Buffer.PlainBuffer(data.copyOfRange(magic.size, data.size))
@@ -139,24 +139,28 @@ fun signWithSecurityKey(context: Context, key: SkKey, message: ByteArray, timeou
     ).first()
   }
 
+  return skSignatureBlob(key.type, assertion.authenticatorData, assertion.signature)
+}
+
+/** SSH signature blob (`string type, string sig, byte flags, uint32 counter`) from a CTAP assertion. */
+internal fun skSignatureBlob(type: String, authData: ByteArray, signature: ByteArray): ByteArray {
   // authenticatorData = rpIdHash (32) | flags (1) | signCount (4, big-endian) | …
-  val authData = assertion.authenticatorData
   val flags = authData[32]
   val counter = Buffer.PlainBuffer(authData.copyOfRange(33, 37)).readUInt32()
 
-  val sig = if (key.type == SK_ECDSA) {
+  val sig = if (type == SK_ECDSA) {
     // CTAP returns an ASN.1 DER ECDSA signature; SSH wants two mpints.
-    val seq = ASN1Sequence.getInstance(assertion.signature)
+    val seq = ASN1Sequence.getInstance(signature)
     Buffer.PlainBuffer()
       .putMPInt(ASN1Integer.getInstance(seq.getObjectAt(0)).positiveValue)
       .putMPInt(ASN1Integer.getInstance(seq.getObjectAt(1)).positiveValue)
       .compactData
   } else {
-    assertion.signature
+    signature
   }
 
   return Buffer.PlainBuffer()
-    .putString(key.type)
+    .putString(type)
     .putString(sig)
     .putByte(flags)
     .putUInt32(counter)
@@ -208,9 +212,9 @@ private fun <T> withYubiKey(context: Context, timeoutMs: Long, status: SkStatus,
   }
 }
 
-private const val SSH_APPLICATION = "ssh:"
-private const val COSE_EDDSA = -8
-private const val COSE_ES256 = -7
+internal const val SSH_APPLICATION = "ssh:"
+internal const val COSE_EDDSA = -8
+internal const val COSE_ES256 = -7
 
 class GeneratedSkKey(val type: String, val privateKey: String, val publicKey: String, val publicBlob: ByteArray)
 
@@ -250,10 +254,16 @@ fun generateSecurityKey(context: Context, comment: String, pin: String?, timeout
 
   val attested = AuthenticatorData.parseFrom(ByteBuffer.wrap(cred.authenticatorData)).attestedCredentialData
     ?: throw SshError("SSH", "La YubiKey n’a pas renvoyé de clé")
-  val cose = attested.cosePublicKey
-  val keyHandle = attested.credentialId
+  return skKeyFile(attested.cosePublicKey, attested.credentialId, comment, SecureRandom().nextInt())
+}
+
+/**
+ * OpenSSH sk private key file (unencrypted openssh-key-v1, PROTOCOL.u2f) for a credential whose COSE public key
+ * is [cose]. [check] is the random check value OpenSSH repeats at the start of the private section.
+ */
+internal fun skKeyFile(cose: Map<Int, *>, keyHandle: ByteArray, comment: String, check: Int): GeneratedSkKey {
   // Public part, in the order PROTOCOL.u2f puts it in both the public blob and the private section.
-  val (type, keyFields) = when ((cose[3] as Number).toInt()) {
+  val (type, keyFields) = when ((cose[3] as? Number)?.toInt()) {
     COSE_EDDSA -> SK_ED25519 to Buffer.PlainBuffer().putBytes(cose[-2] as ByteArray)
     COSE_ES256 -> SK_ECDSA to Buffer.PlainBuffer()
       .putString("nistp256")
@@ -262,7 +272,6 @@ fun generateSecurityKey(context: Context, comment: String, pin: String?, timeout
   }
   val publicBlob = Buffer.PlainBuffer().putString(type).putRawBytes(keyFields.compactData).putString(SSH_APPLICATION).compactData
 
-  val check = SecureRandom().nextInt()
   val section = Buffer.PlainBuffer()
     .putUInt32(check.toLong() and 0xffffffffL)
     .putUInt32(check.toLong() and 0xffffffffL)
@@ -285,11 +294,11 @@ fun generateSecurityKey(context: Context, comment: String, pin: String?, timeout
     .putBytes(publicBlob)
     .putBytes(section.compactData)
     .compactData
-  val body = Base64.encodeToString(file, Base64.NO_WRAP).chunked(70).joinToString("\n")
+  val body = Base64.toBase64String(file).chunked(70).joinToString("\n")
   return GeneratedSkKey(
     type,
     "-----BEGIN OPENSSH PRIVATE KEY-----\n$body\n-----END OPENSSH PRIVATE KEY-----\n",
-    "$type ${Base64.encodeToString(publicBlob, Base64.NO_WRAP)} $comment",
+    "$type ${Base64.toBase64String(publicBlob)} $comment",
     publicBlob,
   )
 }
@@ -317,4 +326,4 @@ class AuthSecurityKey(
   }
 }
 
-fun skPublicKeyLine(key: SkKey) = "${key.type} ${Base64.encodeToString(key.publicBlob, Base64.NO_WRAP)}"
+fun skPublicKeyLine(key: SkKey) = "${key.type} ${Base64.toBase64String(key.publicBlob)}"
