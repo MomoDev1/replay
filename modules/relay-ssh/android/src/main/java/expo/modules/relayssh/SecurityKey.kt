@@ -3,6 +3,7 @@ package expo.modules.relayssh
 import android.content.Context
 import com.hierynomus.sshj.userauth.keyprovider.bcrypt.BCrypt
 import com.yubico.yubikit.android.YubiKitManager
+import com.yubico.yubikit.android.transport.usb.UsbYubiKeyDevice
 import com.yubico.yubikit.android.transport.usb.UsbConfiguration
 import com.yubico.yubikit.core.application.CommandState
 import com.yubico.yubikit.core.fido.CtapException
@@ -20,13 +21,16 @@ import net.schmizz.sshj.userauth.method.AbstractAuthMethod
 import org.bouncycastle.asn1.ASN1Integer
 import org.bouncycastle.asn1.ASN1Sequence
 import org.bouncycastle.util.encoders.Base64
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -167,32 +171,58 @@ internal fun skSignatureBlob(type: String, authData: ByteArray, signature: ByteA
     .compactData
 }
 
+/** One YubiKey operation at a time: two CTAPHID channels talking to the key at once confuse each other. */
+private val yubiKeyLock = Semaphore(1)
+
+/** Attempts per operation: a fresh connection gets past a stale packet left on the key by an earlier exchange. */
+private const val YUBIKEY_ATTEMPTS = 3
+
 /**
  * Waits for a YubiKey over USB, runs [block] on its FIDO2 session and maps the usual failures to SshError.
  * [status] gets "insert" (waiting for the key), "touch" (key found, waiting for the touch) then "done".
+ * Transport errors (e.g. "Wrong Channel ID": the key answered on another CTAPHID channel, left over from an
+ * earlier exchange) are retried on a new connection; CTAP errors (wrong key, PIN…) are not.
  */
 private fun <T> withYubiKey(context: Context, timeoutMs: Long, status: SkStatus, block: (Ctap2Session, CommandState) -> T): T {
-  val result = CompletableFuture<T>()
+  val deadline = System.currentTimeMillis() + timeoutMs
+  fun remaining() = maxOf(1L, deadline - System.currentTimeMillis())
+  if (!yubiKeyLock.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) {
+    throw SshError("TIMEOUT", "La YubiKey est occupée par une autre opération, réessaie.")
+  }
   val state = CommandState()
+  val finished = AtomicBoolean(false)
   val manager = YubiKitManager(context)
-  status("insert")
-  manager.startUsbDiscovery(UsbConfiguration()) { device ->
-    if (result.isDone) return@startUsbDiscovery
-    device.requestConnection(FidoConnection::class.java) { conn ->
-      try {
-        val session = Ctap2Session(conn.value)
-        status("touch")
-        result.complete(block(session, state))
-      } catch (e: Throwable) {
-        result.completeExceptionally(e)
+  var worker: CompletableFuture<T>? = null
+  try {
+    status("insert")
+    val found = CompletableFuture<UsbYubiKeyDevice>()
+    manager.startUsbDiscovery(UsbConfiguration()) { device -> found.complete(device) }
+    val device = try {
+      found.get(remaining(), TimeUnit.MILLISECONDS)
+    } catch (e: TimeoutException) {
+      throw SshError("TIMEOUT", "YubiKey non détectée : branche-la en USB-C et accepte l’accès USB.")
+    }
+    status("touch")
+
+    fun attempt(): T {
+      var n = 1
+      while (true) {
+        try {
+          return device.openConnection(FidoConnection::class.java).use { conn -> block(Ctap2Session(conn), state) }
+        } catch (e: IOException) {
+          if (n >= YUBIKEY_ATTEMPTS || finished.get()) throw e
+          n++
+          Thread.sleep(250)
+        }
       }
     }
-  }
-  try {
-    return result.get(timeoutMs, TimeUnit.MILLISECONDS)
-  } catch (e: TimeoutException) {
-    state.cancel()
-    throw SshError("TIMEOUT", "YubiKey non détectée ou non touchée à temps.")
+    val job = CompletableFuture.supplyAsync { attempt() }
+    worker = job
+    return try {
+      job.get(remaining(), TimeUnit.MILLISECONDS)
+    } catch (e: TimeoutException) {
+      throw SshError("TIMEOUT", "YubiKey non touchée à temps.")
+    }
   } catch (e: ExecutionException) {
     val cause = e.cause ?: e
     if (cause is SshError) throw cause
@@ -204,11 +234,21 @@ private fun <T> withYubiKey(context: Context, timeoutMs: Long, status: SkStatus,
         SshError("PIN_BLOCKED", "Code PIN bloqué : débranche et rebranche la YubiKey (ou réinitialise-la si le PIN est bloqué définitivement).", cause)
       CtapException.ERR_OPERATION_DENIED, CtapException.ERR_ACTION_TIMEOUT, CtapException.ERR_USER_ACTION_TIMEOUT ->
         SshError("TIMEOUT", "YubiKey non touchée à temps.", cause)
+      null -> if (cause is IOException) {
+        SshError("SSH", "La communication USB avec la YubiKey a échoué (${cause.message}). Débranche-la, rebranche-la et réessaie.", cause)
+      } else {
+        SshError("SSH", "Erreur YubiKey : ${cause.message ?: cause.javaClass.simpleName}", cause)
+      }
       else -> SshError("SSH", "Erreur YubiKey : ${cause.message ?: cause.javaClass.simpleName}", cause)
     }
   } finally {
+    finished.set(true)
+    state.cancel()
+    // Let a cancelled operation end before the next one may talk to the key.
+    runCatching { worker?.get(3, TimeUnit.SECONDS) }
     manager.stopUsbDiscovery()
     status("done")
+    yubiKeyLock.release()
   }
 }
 
