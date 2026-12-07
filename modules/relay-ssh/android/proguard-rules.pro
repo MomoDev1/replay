@@ -15,3 +15,7 @@
 -keep class com.hierynomus.sshj.** { *; }
 -keep class net.i2p.crypto.eddsa.** { *; }
 -dontwarn org.bouncycastle.**
+
+# YubiKit registers its USB connection handlers and CBOR types by class.
+-keep class com.yubico.yubikit.** { *; }
+-dontwarn com.squareup.moshi.**
