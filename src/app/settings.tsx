@@ -1,8 +1,8 @@
 import Constants from 'expo-constants';
 import { router } from 'expo-router';
-import { ChevronLeft, ChevronRight } from 'lucide-react-native';
+import { ChevronLeft, ChevronRight, KeyRound } from 'lucide-react-native';
 import { useState } from 'react';
-import { Alert, Pressable, ScrollView, Text, View } from 'react-native';
+import { Alert, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Card, Mono, s, SectionLabel, Segmented } from '@/components/ui';
@@ -80,7 +80,15 @@ export default function Settings() {
           {keys.map((k, i) => (
             <Pressable key={k.id} onPress={() => router.push(`/key/${k.id}`)} style={[s.row, { padding: 14, borderTopWidth: i ? 1 : 0, borderColor: C.border }]}>
               <View style={{ flex: 1 }}>
-                <Mono>{k.name}</Mono>
+                <View style={[s.row, { gap: 6 }]}>
+                  <Mono>{k.name}</Mono>
+                  {k.type.startsWith('sk-') && (
+                    <View style={[s.row, { gap: 3, backgroundColor: C.orangeBg, borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1 }]}>
+                      <KeyRound size={10} color={C.orange} />
+                      <Text style={{ color: C.orange, fontSize: 10, fontWeight: '600' }}>YubiKey</Text>
+                    </View>
+                  )}
+                </View>
                 <Mono style={{ fontSize: 10, color: C.dim, marginTop: 2 }} numberOfLines={1}>
                   {k.type} · {k.fingerprint}
                 </Mono>
@@ -99,6 +107,23 @@ export default function Settings() {
               <Text style={{ color: C.accent, fontWeight: '600' }}>Importer…</Text>
             </Pressable>
           </View>
+        </Card>
+
+        <SectionLabel>YubiKey (clé de sécurité)</SectionLabel>
+        <Card style={{ padding: 14, gap: 8 }}>
+          {Platform.OS === 'android' ? (
+            <>
+              <Text style={{ color: C.text }}>Connexion SSH avec une YubiKey branchée en USB-C</Text>
+              <Text style={[s.muted, { fontSize: 12 }]}>1. Sur ton ordinateur, crée la clé avec la YubiKey branchée :</Text>
+              <Mono selectable style={{ fontSize: 11, color: C.muted }}>ssh-keygen -t ed25519-sk</Mono>
+              <Text style={[s.muted, { fontSize: 12 }]}>2. Ajoute la clé publique (.pub) dans ~/.ssh/authorized_keys du serveur.</Text>
+              <Text style={[s.muted, { fontSize: 12 }]}>3. Importe le fichier id_ed25519_sk ici (Importer… ci-dessus) et choisis-le comme clé du serveur.</Text>
+              <Text style={[s.muted, { fontSize: 12 }]}>4. À la connexion, branche la YubiKey et touche-la quand elle clignote.</Text>
+              <Text style={[s.muted, { fontSize: 11, color: C.dim }]}>Pas encore pris en charge : NFC, code PIN (-O verify-required).</Text>
+            </>
+          ) : (
+            <Text style={s.muted}>Les clés YubiKey (ed25519-sk) ne sont prises en charge que sur Android pour l’instant.</Text>
+          )}
         </Card>
 
         <SectionLabel>À propos</SectionLabel>

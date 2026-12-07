@@ -2,7 +2,7 @@ import * as Clipboard from 'expo-clipboard';
 import { router, useLocalSearchParams } from 'expo-router';
 import { Copy, Share2 } from 'lucide-react-native';
 import { useState } from 'react';
-import { Alert, Share, Text, View } from 'react-native';
+import { Alert, Platform, Share, Text, View } from 'react-native';
 
 import { Button, Card, Mono, s, SectionLabel, Sheet, SheetHeader } from '@/components/ui';
 import { useServers } from '@/store/servers';
@@ -16,6 +16,7 @@ export default function KeyDetail() {
   if (!k) return null;
 
   const pub = k.publicKey.trim();
+  const hardware = k.type.startsWith('sk-');
   const usage = servers.filter((sv) => sv.auth === 'key' && sv.keyId === k.id).length;
   // One-liner to paste in a shell already open on the target server
   const cmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '${pub}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
@@ -43,6 +44,17 @@ export default function KeyDetail() {
   return (
     <Sheet>
       <SheetHeader title={k.name} subtitle={<Mono style={{ color: C.muted, fontSize: 10 }} numberOfLines={1}>{k.type} · {k.fingerprint}</Mono>} />
+
+      {hardware && (
+        <Card style={{ marginTop: 12, backgroundColor: C.orangeBg, borderColor: C.orange }}>
+          <Text style={{ color: C.orange, fontWeight: '600' }}>Clé YubiKey</Text>
+          <Text style={[s.muted, { fontSize: 12, marginTop: 4 }]}>
+            {Platform.OS === 'android'
+              ? 'À la connexion, branche la YubiKey qui a créé cette clé en USB-C et touche-la quand elle clignote. Accepte l’accès USB si Android le demande.'
+              : 'Les clés YubiKey ne sont prises en charge que sur Android pour l’instant.'}
+          </Text>
+        </Card>
+      )}
 
       <SectionLabel>Clé publique</SectionLabel>
       <Card>

@@ -3,7 +3,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File } from 'expo-file-system';
 import { router } from 'expo-router';
 import { useState } from 'react';
-import { Alert, Pressable, Text, TextInput, View } from 'react-native';
+import { Alert, Platform, Pressable, Text, TextInput, View } from 'react-native';
 
 import { Button, Card, s, SectionLabel, Sheet, SheetHeader } from '@/components/ui';
 import { asSshError } from '@/lib/ssh';
@@ -49,6 +49,11 @@ export default function ImportKey() {
         <Button title="Depuis un fichier" variant="ghost" style={{ flex: 1 }} onPress={fromFile} />
         <Button title="Coller" variant="ghost" style={{ flex: 1 }} onPress={fromClipboard} />
       </View>
+      {Platform.OS === 'android' && (
+        <Text style={[s.muted, { fontSize: 12, marginTop: 10, paddingHorizontal: 4 }]}>
+          YubiKey : importe le fichier id_ed25519_sk (ou id_ecdsa_sk) créé par ssh-keygen -t ed25519-sk. Il ne contient pas de secret, la signature se fait sur la YubiKey.
+        </Text>
+      )}
       <SectionLabel>Nom</SectionLabel>
       <Card style={{ paddingVertical: 4 }}>
         <TextInput value={name} onChangeText={setName} autoCapitalize="none" placeholder="id_ed25519" placeholderTextColor={C.dim} style={{ color: C.text, fontFamily: mono, paddingVertical: 10 }} />
