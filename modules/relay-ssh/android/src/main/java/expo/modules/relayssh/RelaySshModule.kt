@@ -36,7 +36,6 @@ import java.security.PublicKey
 import java.security.SecureRandom
 import java.security.Security
 import java.util.UUID
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -101,13 +100,13 @@ private fun mapError(e: Throwable, host: String, port: Int): SshError = when (e)
 
 class RelaySshModule : Module() {
   private val conns = ConcurrentHashMap<String, Conn>()
-  // YubiKey PIN requests waiting for `providePin`, by session.
-  private val pinRequests = ConcurrentHashMap<String, CompletableFuture<String?>>()
+  // YubiKey PIN requests waiting for `providePin`.
+  private val pins = PinBroker()
 
   private fun conn(id: String) = conns[id] ?: throw SshError("NO_SESSION", "Session inconnue : $id")
 
   private fun close(id: String, reason: String?) {
-    pinRequests.remove(id)?.complete(null)
+    pins.cancel(id)
     val c = conns.remove(id) ?: return
     runCatching { c.shell?.close() }
     runCatching { c.session?.close() }
@@ -185,22 +184,10 @@ class RelaySshModule : Module() {
                 sendEvent("onSecurityKey", mapOf("sessionId" to id, "state" to state) + extra)
               }
 
-              override fun askPin(retries: Int?, wrong: Boolean): String? {
-                val request = CompletableFuture<String?>()
-                pinRequests[id] = request
-                status("pin", mapOf("retries" to retries, "wrongPin" to wrong))
-                return try {
-                  request.get(waitMs, TimeUnit.MILLISECONDS)
-                } catch (e: Exception) {
-                  null
-                } finally {
-                  pinRequests.remove(id, request)
-                }
-              }
+              override fun askPin(retries: Int?, wrong: Boolean) =
+                pins.ask(id, waitMs) { status("pin", mapOf("retries" to retries, "wrongPin" to wrong)) }
 
-              override fun cancelPin() {
-                pinRequests.remove(id)?.complete(null)
-              }
+              override fun cancelPin() = pins.cancel(id)
             }
             c.client.auth(opts.user, AuthSecurityKey(sk) { data -> signWithSecurityKey(context, sk, data, waitMs, prompt) })
           } else if (opts.privateKey != null) {
@@ -223,7 +210,7 @@ class RelaySshModule : Module() {
 
     // Answers an `onSecurityKey` "pin" event; null cancels the login.
     Function("providePin") { id: String, pin: String? ->
-      pinRequests.remove(id)?.complete(pin)
+      pins.provide(id, pin)
       Unit
     }
 
