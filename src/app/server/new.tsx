@@ -1,9 +1,10 @@
 import { router, useLocalSearchParams } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { SecurityKeyPrompt } from '@/components/security-key-prompt';
 import { Button, Card, Dot, Mono, Radio, s, SectionLabel, Segmented } from '@/components/ui';
 import { getKnownHost, setKnownHost } from '@/lib/db';
 import { asSshError, credentialsFor, ssh } from '@/lib/ssh';
@@ -41,6 +42,8 @@ export default function ServerForm() {
   const [path, setPath] = useState(existing?.path ?? '');
   const [test, setTest] = useState<Test | null>(null);
   const [busy, setBusy] = useState(false);
+  // Session of the running test, for the YubiKey prompt.
+  const testSid = useRef<string | null>(null);
 
   const portNum = Number(port);
   const problems = [
@@ -61,10 +64,12 @@ export default function ServerForm() {
     if (problems.length) return Alert.alert('Formulaire incomplet', problems.join('\n'));
     setTest({ state: 'running' });
     let sid: string | null = null;
+    testSid.current = null;
     try {
       const creds = await credentialsFor({ id: existing?.id ?? '', user: user.trim(), auth, keyId }, auth === 'password' && password ? password : undefined);
       const r = await ssh().connect({ host: host.trim(), port: portNum, knownFingerprint: await getKnownHost(db, host.trim(), portNum) });
       sid = r.sessionId;
+      testSid.current = sid;
       await ssh().authenticate(sid, creds);
       setTest({ state: 'ok', latencyMs: r.latencyMs, fingerprint: r.fingerprint });
     } catch (e) {
@@ -194,6 +199,7 @@ export default function ServerForm() {
           </Card>
 
           <Button title="Tester la connexion" variant="ghost" style={{ marginTop: 20 }} onPress={runTest} icon={test?.state === 'running' ? <ActivityIndicator size="small" color={C.text} /> : undefined} />
+          {test?.state === 'running' && <SecurityKeyPrompt session={testSid} />}
           {test?.state === 'ok' && (
             <Mono style={{ color: C.green, fontSize: 11, textAlign: 'center', marginTop: 8 }}>
               ✓ OK · {test.latencyMs} ms · empreinte {test.fingerprint}

@@ -8,7 +8,10 @@ import com.yubico.yubikit.android.transport.usb.UsbConfiguration
 import com.yubico.yubikit.core.application.CommandState
 import com.yubico.yubikit.core.fido.CtapException
 import com.yubico.yubikit.core.fido.FidoConnection
+import com.yubico.yubikit.fido.ctap.ClientPin
 import com.yubico.yubikit.fido.ctap.Ctap2Session
+import com.yubico.yubikit.fido.ctap.PinUvAuthProtocolV1
+import com.yubico.yubikit.fido.ctap.PinUvAuthProtocolV2
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.Message
 import net.schmizz.sshj.common.SSHPacket
@@ -108,39 +111,76 @@ fun parseSkKey(pem: String, passphrase: String?): SkKey? {
   }
 }
 
-/** What the YubiKey is waiting for, reported to JS so the connection screen can tell the user. */
-typealias SkStatus = (state: String) -> Unit
+/** Lets the YubiKey code talk to the user (via JS) while `authenticate` is blocked on the key. */
+interface SkPrompt {
+  /** `insert`, `pin`, `touch` or `done`. */
+  fun status(state: String, extra: Map<String, Any?> = emptyMap())
+
+  /** Asks the user for the YubiKey's FIDO PIN and blocks until it is typed; null if they cancel. */
+  fun askPin(retries: Int?, wrong: Boolean): String?
+
+  /** Unblocks a pending `askPin` (timeout or disconnect). */
+  fun cancelPin()
+}
+
+private fun ctapError(e: CtapException): SshError = when (e.ctapError) {
+  CtapException.ERR_NO_CREDENTIALS -> SshError("AUTH_FAILED", "Cette YubiKey ne correspond pas à la clé enregistrée.", e)
+  CtapException.ERR_PIN_NOT_SET -> SshError("AUTH_FAILED", "Aucun code PIN n’est défini sur cette YubiKey (ykman fido access change-pin).", e)
+  CtapException.ERR_PIN_BLOCKED -> SshError("AUTH_FAILED", "Code PIN de la YubiKey bloqué après trop d’erreurs. Seule une réinitialisation FIDO (qui efface ses clés) le débloque.", e)
+  CtapException.ERR_PIN_AUTH_BLOCKED -> SshError("AUTH_FAILED", "Trop d’essais de code PIN : débranche puis rebranche la YubiKey avant de réessayer.", e)
+  CtapException.ERR_OPERATION_DENIED, CtapException.ERR_KEEPALIVE_CANCEL, CtapException.ERR_USER_ACTION_TIMEOUT ->
+    SshError("TIMEOUT", "YubiKey non touchée à temps.", e)
+  else -> SshError("SSH", "Erreur YubiKey : ${e.message}", e)
+}
 
 /**
  * Signs `message` with the YubiKey plugged in over USB (CTAP2 getAssertion) and returns the SSH signature
- * blob (`string type, string sig, byte flags, uint32 counter`).
+ * blob (`string type, string sig, byte flags, uint32 counter`). Asks for the PIN when the key was created
+ * with `-O verify-required`, or when the YubiKey itself demands one.
  */
-fun signWithSecurityKey(context: Context, key: SkKey, message: ByteArray, timeoutMs: Long, status: SkStatus): ByteArray {
-  if (key.flags and FLAG_USER_VERIFICATION != 0) {
-    throw SshError("UNSUPPORTED", "Cette clé exige le code PIN de la YubiKey (créée avec -O verify-required), ce n’est pas encore pris en charge.")
-  }
+fun signWithSecurityKey(context: Context, key: SkKey, message: ByteArray, timeoutMs: Long, prompt: SkPrompt): ByteArray {
   val clientDataHash = MessageDigest.getInstance("SHA-256").digest(message)
+  val allowList = listOf(mapOf("type" to "public-key", "id" to key.keyHandle))
+  val options = mapOf("up" to (key.flags and FLAG_USER_PRESENCE != 0))
   val result = CompletableFuture<Ctap2Session.AssertionData>()
   val state = CommandState()
   val manager = YubiKitManager(context)
-  status("insert")
+  prompt.status("insert")
   manager.startUsbDiscovery(UsbConfiguration()) { device ->
     if (result.isDone) return@startUsbDiscovery
     device.requestConnection(FidoConnection::class.java) { conn ->
       try {
         val session = Ctap2Session(conn.value)
-        status("touch")
-        val assertions = session.getAssertions(
-          key.application,
-          clientDataHash,
-          listOf(mapOf("type" to "public-key", "id" to key.keyHandle)),
-          null,
-          mapOf("up" to (key.flags and FLAG_USER_PRESENCE != 0)),
-          null,
-          null,
-          state,
-        )
-        result.complete(assertions.first())
+        var needPin = key.flags and FLAG_USER_VERIFICATION != 0
+        var wrongPin = false
+        while (!result.isDone) {
+          var pinUvAuthParam: ByteArray? = null
+          var pinUvAuthProtocol: Int? = null
+          if (needPin) {
+            val protocol = if (session.cachedInfo.pinUvAuthProtocols.contains(PinUvAuthProtocolV2.VERSION)) PinUvAuthProtocolV2() else PinUvAuthProtocolV1()
+            val clientPin = ClientPin(session, protocol)
+            val retries = runCatching { clientPin.pinRetries.count }.getOrNull()
+            val pin = prompt.askPin(retries, wrongPin) ?: throw SshError("AUTH_FAILED", "Saisie du code PIN annulée.")
+            val token = try {
+              clientPin.getPinToken(pin.toCharArray(), ClientPin.PIN_PERMISSION_GA, key.application)
+            } catch (e: CtapException) {
+              if (e.ctapError != CtapException.ERR_PIN_INVALID) throw e
+              wrongPin = true
+              continue
+            }
+            pinUvAuthParam = protocol.authenticate(token, clientDataHash)
+            pinUvAuthProtocol = protocol.version
+          }
+          prompt.status("touch")
+          try {
+            val assertions = session.getAssertions(key.application, clientDataHash, allowList, null, options, pinUvAuthParam, pinUvAuthProtocol, state)
+            result.complete(assertions.first())
+          } catch (e: CtapException) {
+            // YubiKeys set to "always require UV" refuse an assertion without the PIN.
+            if (needPin || e.ctapError != CtapException.ERR_PUAT_REQUIRED) throw e
+            needPin = true
+          }
+        }
       } catch (e: Throwable) {
         result.completeExceptionally(e)
       }
@@ -151,17 +191,17 @@ fun signWithSecurityKey(context: Context, key: SkKey, message: ByteArray, timeou
     result.get(timeoutMs, TimeUnit.MILLISECONDS)
   } catch (e: TimeoutException) {
     state.cancel()
-    throw SshError("TIMEOUT", "YubiKey non détectée ou non touchée à temps.")
+    prompt.cancelPin()
+    throw SshError("TIMEOUT", "YubiKey non détectée, code PIN non saisi ou clé non touchée à temps.")
   } catch (e: ExecutionException) {
-    val cause = e.cause ?: e
-    throw when {
-      cause is CtapException && cause.ctapError == CtapException.ERR_NO_CREDENTIALS ->
-        SshError("AUTH_FAILED", "Cette YubiKey ne correspond pas à la clé enregistrée.", cause)
+    throw when (val cause = e.cause ?: e) {
+      is SshError -> cause
+      is CtapException -> ctapError(cause)
       else -> SshError("SSH", "Erreur YubiKey : ${cause.message ?: cause.javaClass.simpleName}", cause)
     }
   } finally {
     manager.stopUsbDiscovery()
-    status("done")
+    prompt.status("done")
   }
 
   // authenticatorData = rpIdHash (32) | flags (1) | signCount (4, big-endian) | …

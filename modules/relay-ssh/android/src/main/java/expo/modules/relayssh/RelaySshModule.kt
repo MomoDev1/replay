@@ -36,6 +36,7 @@ import java.security.PublicKey
 import java.security.SecureRandom
 import java.security.Security
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -100,10 +101,13 @@ private fun mapError(e: Throwable, host: String, port: Int): SshError = when (e)
 
 class RelaySshModule : Module() {
   private val conns = ConcurrentHashMap<String, Conn>()
+  // YubiKey PIN requests waiting for `providePin`, by session.
+  private val pinRequests = ConcurrentHashMap<String, CompletableFuture<String?>>()
 
   private fun conn(id: String) = conns[id] ?: throw SshError("NO_SESSION", "Session inconnue : $id")
 
   private fun close(id: String, reason: String?) {
+    pinRequests.remove(id)?.complete(null)
     val c = conns.remove(id) ?: return
     runCatching { c.shell?.close() }
     runCatching { c.session?.close() }
@@ -173,13 +177,32 @@ class RelaySshModule : Module() {
           if (sk != null) {
             // FIDO key (YubiKey): the signature is made by the key itself, which the user plugs in and touches.
             val context = appContext.reactContext ?: throw SshError("SSH", "Contexte Android indisponible")
-            val waitMs = 60_000L
+            // Room to plug the key in, type the PIN and touch it (OpenSSH's LoginGraceTime is 120 s).
+            val waitMs = 110_000L
             c.client.transport.timeoutMs = maxOf(c.client.transport.timeoutMs, waitMs.toInt())
-            c.client.auth(opts.user, AuthSecurityKey(sk) { data ->
-              signWithSecurityKey(context, sk, data, waitMs) { state ->
-                sendEvent("onSecurityKey", mapOf("sessionId" to id, "state" to state))
+            val prompt = object : SkPrompt {
+              override fun status(state: String, extra: Map<String, Any?>) {
+                sendEvent("onSecurityKey", mapOf("sessionId" to id, "state" to state) + extra)
               }
-            })
+
+              override fun askPin(retries: Int?, wrong: Boolean): String? {
+                val request = CompletableFuture<String?>()
+                pinRequests[id] = request
+                status("pin", mapOf("retries" to retries, "wrongPin" to wrong))
+                return try {
+                  request.get(waitMs, TimeUnit.MILLISECONDS)
+                } catch (e: Exception) {
+                  null
+                } finally {
+                  pinRequests.remove(id, request)
+                }
+              }
+
+              override fun cancelPin() {
+                pinRequests.remove(id)?.complete(null)
+              }
+            }
+            c.client.auth(opts.user, AuthSecurityKey(sk) { data -> signWithSecurityKey(context, sk, data, waitMs, prompt) })
           } else if (opts.privateKey != null) {
             val finder = opts.passphrase?.let { p ->
               object : PasswordFinder {
@@ -196,6 +219,12 @@ class RelaySshModule : Module() {
           throw mapError(e, "", 0)
         }
       }
+    }
+
+    // Answers an `onSecurityKey` "pin" event; null cancels the login.
+    Function("providePin") { id: String, pin: String? ->
+      pinRequests.remove(id)?.complete(pin)
+      Unit
     }
 
     AsyncFunction("startShell") Coroutine { id: String, cols: Int, rows: Int ->
