@@ -7,7 +7,11 @@ export type GeneratedKey = { privateKey: string; publicKey: string; fingerprint:
 export type ExecResult = { stdout: string; stderr: string; exitCode: number };
 export type KeyInfo ={ type: string; publicKey: string; fingerprint: string };
 
+export type SecurityKeyState = 'insert' | 'touch' | 'done';
+
 export type RelaySshModuleEvents = {
   onData: (e: { sessionId: string; data: string }) => void;
   onClose: (e: { sessionId: string; reason: string | null }) => void;
+  /** Android only: progress of a YubiKey (FIDO `sk-` key) signature during `authenticate`. */
+  onSecurityKey: (e: { sessionId: string; state: SecurityKeyState }) => void;
 };

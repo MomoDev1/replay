@@ -170,6 +170,10 @@ enum SshKeys {
     guard try r.uint32() == 1 else { throw SshFailure("BAD_KEY", "Clé privée illisible : fichiers à plusieurs clés non pris en charge") }
     let publicBlob = try r.string()
     var section = try r.string()
+    var publicType = SshReader(publicBlob)
+    if let t = try? publicType.text(), t.hasPrefix("sk-") {
+      throw SshFailure("BAD_KEY", "Les clés YubiKey (\(t)) ne sont prises en charge que sur Android pour l’instant.")
+    }
 
     if cipher != "none" {
       guard let passphrase, !passphrase.isEmpty else { throw SshFailure("BAD_KEY", "Clé privée chiffrée : saisis sa phrase de passe") }

@@ -1,6 +1,6 @@
 import { router, useLocalSearchParams } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
-import { Check, ShieldQuestion, X } from 'lucide-react-native';
+import { Check, KeyRound, ShieldQuestion, X } from 'lucide-react-native';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, ScrollView, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -9,6 +9,7 @@ import { Button, Card, Dot, Mono, s, SectionLabel } from '@/components/ui';
 import { forgetKnownHost, getKnownHost, setKnownHost } from '@/lib/db';
 import { asSshError, credentialsFor, ssh, type SshError } from '@/lib/ssh';
 import type { Server } from '@/lib/types';
+import RelaySsh, { type SecurityKeyState } from 'relay-ssh';
 import { openSession } from '@/store/session';
 import { useServer, useServers } from '@/store/servers';
 import { C } from '@/theme';
@@ -19,9 +20,10 @@ type Pending = { sessionId: string; fingerprint: string; latencyMs: number };
 
 const isPrivate = (host: string) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host) || host.endsWith('.local');
 
-function hints(err: SshError, sv: Server): [string, string][] {
+function hints(err: SshError, sv: Server, hardwareKey: boolean): [string, string][] {
   switch (err.code) {
     case 'TIMEOUT':
+      if (hardwareKey && /YubiKey/.test(err.message)) return [[C.orange, 'Branche la YubiKey en USB-C et touche-la quand elle clignote.'], [C.dim, 'Accepte la demande d’accès USB d’Android si elle s’affiche.']];
       return [
         ...(isPrivate(sv.host) ? ([[C.orange, 'Adresse privée : le VPN de l’équipe est-il actif ?']] as [string, string][]) : []),
         [C.dim, `Port ${sv.port} filtré par le pare-feu ?`],
@@ -32,12 +34,14 @@ function hints(err: SshError, sv: Server): [string, string][] {
     case 'DNS':
       return [[C.orange, `Le nom « ${sv.host} » ne se résout pas.`], [C.dim, 'Vérifie l’orthographe ou utilise l’adresse IP.']];
     case 'AUTH_FAILED':
+      if (hardwareKey) return [[C.orange, 'Est-ce bien la YubiKey qui a créé cette clé (ssh-keygen -t ed25519-sk) ?'], [C.dim, `La clé publique sk-… est-elle dans ~/.ssh/authorized_keys de ${sv.user} ?`]];
       return sv.auth === 'key'
         ? [[C.orange, `La clé publique est-elle dans ~/.ssh/authorized_keys de ${sv.user} ?`], [C.dim, 'Réglages → Clés SSH pour copier la clé publique.']]
         : [[C.orange, `Mot de passe ou utilisateur « ${sv.user} » incorrect ?`], [C.dim, 'PasswordAuthentication est peut-être désactivé côté serveur.']];
     case 'HOST_KEY_MISMATCH':
       return [[C.red, 'Le serveur a peut-être été réinstallé… ou la connexion est interceptée.'], [C.dim, 'Vérifie l’empreinte auprès de l’administrateur avant de continuer.']];
     case 'UNSUPPORTED':
+      if (hardwareKey) return [];
       return [[C.orange, 'Installe le dev build de Hop (Expo Go ne contient pas le module SSH).']];
     default:
       return [];
@@ -59,7 +63,10 @@ function Centered({ children }: { children: ReactNode }) {
 export default function Connect() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const server = useServer(id);
-  const { setStatus } = useServers();
+  const { setStatus, keys } = useServers();
+  // FIDO keys (ssh-keygen -t ed25519-sk) sign on the YubiKey itself.
+  const hardwareKey = server?.auth === 'key' && !!keys.find((k) => k.id === server.keyId)?.type.startsWith('sk-');
+  const [yubikey, setYubikey] = useState<SecurityKeyState | null>(null);
   const db = useSQLiteContext();
   const [step, setStep] = useState(0);
   const [error, setError] = useState<SshError | null>(null);
@@ -128,6 +135,13 @@ export default function Connect() {
   }
 
   useEffect(() => {
+    const sub = RelaySsh?.addListener('onSecurityKey', (e) => {
+      if (e.sessionId === pending.current) setYubikey(e.state === 'done' ? null : e.state);
+    });
+    return () => sub?.remove();
+  }, []);
+
+  useEffect(() => {
     alive.current = true;
     queueMicrotask(run);
     return () => {
@@ -164,8 +178,8 @@ export default function Connect() {
             <Mono style={{ fontSize: 12 }}>{error.message}</Mono>
             <Mono style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>{error.code}</Mono>
           </Card>
-          {hints(error, server).length > 0 && <SectionLabel>Pistes</SectionLabel>}
-          {hints(error, server).map(([c, t]) => (
+          {hints(error, server, hardwareKey).length > 0 && <SectionLabel>Pistes</SectionLabel>}
+          {hints(error, server, hardwareKey).map(([c, t]) => (
             <View key={t} style={[s.row, { gap: 10, marginBottom: 8, alignItems: 'flex-start' }]}>
               <View style={{ marginTop: 5 }}>
                 <Dot color={c} size={6} />
@@ -236,11 +250,19 @@ export default function Connect() {
             <View key={label} style={[s.row, { padding: 14, gap: 10, borderTopWidth: i ? 1 : 0, borderColor: C.border }]}>
               {done ? <Check size={14} color={C.green} /> : <Dot color={active ? C.orange : C.dim} size={6} />}
               <Text style={{ flex: 1, color: done || active ? C.text : C.dim }}>{label}</Text>
-              {i === 2 && (done || active) && <Mono style={{ fontSize: 11, color: C.muted }}>{server.auth === 'key' ? 'clé' : 'mot de passe'}</Mono>}
+              {i === 2 && (done || active) && <Mono style={{ fontSize: 11, color: C.muted }}>{hardwareKey ? 'YubiKey' : server.auth === 'key' ? 'clé' : 'mot de passe'}</Mono>}
             </View>
           );
         })}
       </Card>
+      {yubikey && (
+        <Card style={{ marginTop: 16, borderColor: C.orange + '66', backgroundColor: C.orangeBg }}>
+          <View style={[s.row, { gap: 10 }]}>
+            <KeyRound size={18} color={C.orange} />
+            <Text style={{ flex: 1, color: C.text }}>{yubikey === 'insert' ? 'Branche ta YubiKey en USB-C…' : 'Touche ta YubiKey pour confirmer'}</Text>
+          </View>
+        </Card>
+      )}
       <Button
         title="Annuler"
         variant="ghost"

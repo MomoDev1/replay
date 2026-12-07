@@ -114,7 +114,7 @@ class RelaySshModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("RelaySsh")
 
-    Events("onData", "onClose")
+    Events("onData", "onClose", "onSecurityKey")
 
     OnCreate {
       // Android ships a stripped-down "BC" provider; replace it with the full one so ed25519 / curve25519 work.
@@ -169,7 +169,18 @@ class RelaySshModule : Module() {
       withContext(Dispatchers.IO) {
         val c = conn(id)
         try {
-          if (opts.privateKey != null) {
+          val sk = opts.privateKey?.let { parseSkKey(it, opts.passphrase) }
+          if (sk != null) {
+            // FIDO key (YubiKey): the signature is made by the key itself, which the user plugs in and touches.
+            val context = appContext.reactContext ?: throw SshError("SSH", "Contexte Android indisponible")
+            val waitMs = 60_000L
+            c.client.transport.timeoutMs = maxOf(c.client.transport.timeoutMs, waitMs.toInt())
+            c.client.auth(opts.user, AuthSecurityKey(sk) { data ->
+              signWithSecurityKey(context, sk, data, waitMs) { state ->
+                sendEvent("onSecurityKey", mapOf("sessionId" to id, "state" to state))
+              }
+            })
+          } else if (opts.privateKey != null) {
             val finder = opts.passphrase?.let { p ->
               object : PasswordFinder {
                 override fun reqPassword(resource: Resource<*>?) = p.toCharArray()
@@ -278,6 +289,13 @@ class RelaySshModule : Module() {
     // Validates an imported private key and returns its public half.
     AsyncFunction("inspectKey") Coroutine { privateKey: String, passphrase: String? ->
       withContext(Dispatchers.Default) {
+        parseSkKey(privateKey, passphrase)?.let { sk ->
+          return@withContext mapOf(
+            "type" to sk.type,
+            "publicKey" to skPublicKeyLine(sk),
+            "fingerprint" to sha256Fingerprint(sk.publicBlob),
+          )
+        }
         val finder = passphrase?.let { p ->
           object : PasswordFinder {
             override fun reqPassword(resource: Resource<*>?) = p.toCharArray()
