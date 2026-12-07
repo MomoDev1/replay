@@ -2,7 +2,7 @@
   "expo": {
     "name": "Hop",
     "slug": "relay",
-    "version": "1.0.22",
+    "version": "1.0.25",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": "relay",
