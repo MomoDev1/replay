@@ -1,13 +1,14 @@
 import { router } from 'expo-router';
 import Storage from 'expo-sqlite/kv-store';
-import RelaySsh from 'relay-ssh';
 import { useSyncExternalStore } from 'react';
+import { PermissionsAndroid, Platform } from 'react-native';
+import RelaySsh from 'relay-ssh';
 
 import { LocalShell, utf8Decode } from '@/lib/local-shell';
 import { asSshError, SshError, utf8ToB64 } from '@/lib/ssh';
 import type { Server } from '@/lib/types';
 
-export type IdleTimeout = '5' | '15' | '60' | 'never';
+export type IdleTimeout = '5' | '15' | '60' | '240' | 'never';
 const IDLE_KEY = 'ssh.idleTimeout';
 const MAX_BUFFER = 256 * 1024;
 
@@ -54,12 +55,28 @@ function push(id: string, b64: string) {
 
 // ---------------------------------------------------------------- idle timeout (SSH only)
 
+export const IDLE_OPTIONS: { value: IdleTimeout; label: string }[] = [
+  { value: '5', label: '5 min' },
+  { value: '15', label: '15 min' },
+  { value: '60', label: '1 h' },
+  { value: '240', label: '4 h' },
+  { value: 'never', label: 'Jamais' },
+];
+
+/** Sessions stay open as long as possible unless the user picks a limit. */
 export function getIdleTimeout(): IdleTimeout {
-  return (Storage.getItemSync(IDLE_KEY) as IdleTimeout | null) ?? '15';
+  return (Storage.getItemSync(IDLE_KEY) as IdleTimeout | null) ?? 'never';
+}
+
+/** Android also enforces the limit natively: JS timers are paused while the app is in the background. */
+function syncIdleTimeout() {
+  const t = getIdleTimeout();
+  RelaySsh?.setIdleTimeout?.(t === 'never' ? null : Number(t));
 }
 
 export function setIdleTimeout(v: IdleTimeout) {
   Storage.setItemSync(IDLE_KEY, v);
+  syncIdleTimeout();
   state.tabs.forEach((t) => touch(t.id));
 }
 
@@ -113,7 +130,10 @@ export function openSession(id: string, server: Server, latencyMs: number) {
   if (stale) dropTab(stale.id);
   const tabs = stale ? state.tabs.map((t) => (t.id === stale.id ? tab : t)) : [...state.tabs, tab];
   setState({ tabs, activeId: id, sshId: id });
+  syncIdleTimeout();
   touch(id);
+  // Android 13+: lets the "session ouverte" notification of the background service show. Refusing it is harmless.
+  if (Platform.OS === 'android' && Number(Platform.Version) >= 33) PermissionsAndroid.request('android.permission.POST_NOTIFICATIONS').catch(() => {});
 }
 
 let localCount = 0;

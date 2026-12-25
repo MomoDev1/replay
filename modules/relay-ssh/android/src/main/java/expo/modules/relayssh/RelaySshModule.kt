@@ -1,5 +1,7 @@
 package expo.modules.relayssh
 
+import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Coroutine
@@ -37,6 +39,8 @@ import java.security.SecureRandom
 import java.security.Security
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 class SshError(code: String, message: String, cause: Throwable? = null) : CodedException(code, message, cause)
@@ -57,7 +61,11 @@ class AuthOptions : Record {
 
 private class Conn(val client: SSHClient) {
   var session: Session? = null
-  var shell: Session.Shell? = null
+  @Volatile var shell: Session.Shell? = null
+
+  /** Last keystroke, output or command, for the idle timeout. */
+  @Volatile var lastActivity = SystemClock.elapsedRealtime()
+  fun touch() { lastActivity = SystemClock.elapsedRealtime() }
 }
 
 private fun sha256Fingerprint(blob: ByteArray): String {
@@ -104,6 +112,27 @@ class RelaySshModule : Module() {
   private val pins = PinBroker()
   private val local = ConcurrentHashMap<String, Process>()
 
+  // JS timers stop while the app is in the background, so the idle timeout is enforced here. 0 = never.
+  @Volatile private var idleTimeoutMs = 0L
+  private var idleChecker: ScheduledExecutorService? = null
+
+  private fun closeIdle() {
+    val limit = idleTimeoutMs
+    if (limit <= 0) return
+    val now = SystemClock.elapsedRealtime()
+    conns.filterValues { it.shell != null && now - it.lastActivity >= limit }
+      .keys.forEach { close(it, "Déconnexion automatique après inactivité") }
+  }
+
+  private var serviceContext: Context? = null
+
+  /** Runs the foreground service while at least one shell is open. */
+  @Synchronized private fun updateKeepAlive() {
+    // Kept because reactContext may already be gone in OnDestroy, where the service must still be stopped.
+    val context = appContext.reactContext?.applicationContext?.also { serviceContext = it } ?: serviceContext ?: return
+    SshKeepAliveService.update(context, conns.values.count { it.shell != null })
+  }
+
   private fun conn(id: String) = conns[id] ?: throw SshError("NO_SESSION", "Session inconnue : $id")
 
   private fun close(id: String, reason: String?) {
@@ -112,6 +141,7 @@ class RelaySshModule : Module() {
     runCatching { c.shell?.close() }
     runCatching { c.session?.close() }
     runCatching { c.client.disconnect() }
+    updateKeepAlive()
     sendEvent("onClose", mapOf("sessionId" to id, "reason" to reason))
   }
 
@@ -124,9 +154,12 @@ class RelaySshModule : Module() {
       // Android ships a stripped-down "BC" provider; replace it with the full one so ed25519 / curve25519 work.
       Security.removeProvider("BC")
       Security.insertProviderAt(BouncyCastleProvider(), 1)
+      idleChecker = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "relay-ssh-idle").apply { isDaemon = true } }
+        .apply { scheduleWithFixedDelay({ runCatching { closeIdle() } }, 30, 30, TimeUnit.SECONDS) }
     }
 
     OnDestroy {
+      idleChecker?.shutdownNow()
       conns.keys.toList().forEach { close(it, null) }
       local.values.forEach { runCatching { it.destroyForcibly() } }
       local.clear()
@@ -147,6 +180,8 @@ class RelaySshModule : Module() {
 
           override fun findExistingAlgorithms(hostname: String, port: Int): List<String> = emptyList()
         })
+        // Must be set before connect(): sshj only starts its keep-alive thread there, and only if it is enabled.
+        client.connection.keepAlive.keepAliveInterval = 30
         val started = System.nanoTime()
         try {
           client.connect(opts.host, opts.port)
@@ -160,7 +195,6 @@ class RelaySshModule : Module() {
           runCatching { client.disconnect() }
           throw mapError(e, opts.host, opts.port)
         }
-        client.connection.keepAlive.keepAliveInterval = 30
         val id = UUID.randomUUID().toString()
         conns[id] = Conn(client)
         mapOf(
@@ -217,6 +251,11 @@ class RelaySshModule : Module() {
       Unit
     }
 
+    // Closes shells left without any activity for `minutes`; null = never.
+    Function("setIdleTimeout") { minutes: Int? ->
+      idleTimeoutMs = (minutes ?: 0) * 60_000L
+    }
+
     AsyncFunction("startShell") Coroutine { id: String, cols: Int, rows: Int ->
       withContext(Dispatchers.IO) {
         val c = conn(id)
@@ -225,6 +264,8 @@ class RelaySshModule : Module() {
         val shell = session.startShell()
         c.session = session
         c.shell = shell
+        c.touch()
+        updateKeepAlive()
         Thread({
           val buf = ByteArray(8192)
           var reason: String? = null
@@ -233,6 +274,7 @@ class RelaySshModule : Module() {
             while (true) {
               val n = input.read(buf)
               if (n < 0) break
+              c.touch()
               sendEvent("onData", mapOf("sessionId" to id, "data" to Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)))
             }
           } catch (e: Exception) {
@@ -245,7 +287,9 @@ class RelaySshModule : Module() {
 
     AsyncFunction("write") Coroutine { id: String, data: String ->
       withContext(Dispatchers.IO) {
-        val out = conn(id).shell?.outputStream ?: throw SshError("NO_SHELL", "Aucun shell ouvert")
+        val c = conn(id)
+        c.touch()
+        val out = c.shell?.outputStream ?: throw SshError("NO_SHELL", "Aucun shell ouvert")
         out.write(Base64.decode(data, Base64.NO_WRAP))
         out.flush()
       }
@@ -262,6 +306,7 @@ class RelaySshModule : Module() {
     AsyncFunction("exec") Coroutine { id: String, command: String, timeoutMs: Int? ->
       withContext(Dispatchers.IO) {
         val c = conn(id)
+        c.touch()
         c.client.startSession().use { session ->
           val cmd = session.exec(command)
           // Drain both streams on their own threads: a full stderr window would block the server, and a

@@ -9,7 +9,7 @@ import { Button, Card, Mono, s, SectionLabel, Segmented } from '@/components/ui'
 import { asSshError } from '@/lib/ssh';
 import type { SshKey } from '@/lib/types';
 import { useServers } from '@/store/servers';
-import { getIdleTimeout, setIdleTimeout, type IdleTimeout } from '@/store/session';
+import { getIdleTimeout, IDLE_OPTIONS, setIdleTimeout, type IdleTimeout } from '@/store/session';
 import { C } from '@/theme';
 
 export default function Settings() {
@@ -40,18 +40,18 @@ export default function Settings() {
           <View style={{ padding: 14, gap: 10 }}>
             <Text style={{ color: C.text }}>Déconnexion SSH automatique</Text>
             <Segmented
-              options={[
-                { value: '5', label: '5 min' },
-                { value: '15', label: '15 min' },
-                { value: '60', label: '1 h' },
-                { value: 'never', label: 'Jamais' },
-              ]}
+              options={IDLE_OPTIONS}
               value={timeout}
               onChange={(v) => {
                 setTimeoutVal(v);
                 setIdleTimeout(v);
               }}
             />
+            <Text style={[s.muted, { fontSize: 11 }]}>
+              {Platform.OS === 'android'
+                ? 'Sans activité. Une notification reste affichée tant qu’une session est ouverte : elle permet à Hop de garder la connexion en arrière-plan.'
+                : 'Sans activité, avec Hop à l’écran. iOS coupe les connexions peu après le passage en arrière-plan.'}
+            </Text>
           </View>
           <View style={s.sep} />
           <View style={{ padding: 14, gap: 2 }}>

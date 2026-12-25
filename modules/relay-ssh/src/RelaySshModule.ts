@@ -12,6 +12,8 @@ declare class RelaySshModule extends NativeModule<RelaySshModuleEvents> {
   /** Runs a command on a separate channel of the connection and waits for it to exit. */
   exec(sessionId: string, command: string, timeoutMs: number | null): Promise<ExecResult>;
   disconnect(sessionId: string): Promise<void>;
+  /** Android only: closes shells idle for `minutes`, even in the background where JS timers are paused; null = never. */
+  setIdleTimeout?(minutes: number | null): void;
   /** Android only: answers an `onSecurityKey` "pin" event with the YubiKey PIN; null cancels. */
   providePin(sessionId: string, pin: string | null): void;
   /** Android only: runs `command` with the device's /system/bin/sh in `cwd`. Absent on iOS and older builds. */

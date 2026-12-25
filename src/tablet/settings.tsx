@@ -9,7 +9,7 @@ import { forgetKnownHost, listKnownHosts } from '@/lib/db';
 import { asSshError } from '@/lib/ssh';
 import { useServers } from '@/store/servers';
 import { FONT_MAX, FONT_MIN, setPrefs, termFont, usePrefs } from '@/store/prefs';
-import { getIdleTimeout, setIdleTimeout, type IdleTimeout } from '@/store/session';
+import { getIdleTimeout, IDLE_OPTIONS, setIdleTimeout, type IdleTimeout } from '@/store/session';
 import { alpha, T } from '@/tablet/theme';
 import { Grid, Label, Seg, st, TabletScreen, Tx } from '@/tablet/ui';
 
@@ -134,12 +134,7 @@ export function TabletSettings() {
               <Seg
                 itemWidth={72}
                 style={{ backgroundColor: T.bg }}
-                options={[
-                  { value: '5', label: '5 min' },
-                  { value: '15', label: '15 min' },
-                  { value: '60', label: '1 h' },
-                  { value: 'never', label: 'Jamais' },
-                ]}
+                options={IDLE_OPTIONS}
                 value={timeout}
                 onChange={(v) => {
                   setTimeoutVal(v);
