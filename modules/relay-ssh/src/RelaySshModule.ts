@@ -14,6 +14,10 @@ declare class RelaySshModule extends NativeModule<RelaySshModuleEvents> {
   disconnect(sessionId: string): Promise<void>;
   /** Android only: answers an `onSecurityKey` "pin" event with the YubiKey PIN; null cancels. */
   providePin(sessionId: string, pin: string | null): void;
+  /** Android only: runs `command` with the device's /system/bin/sh in `cwd`. Absent on iOS and older builds. */
+  localExec?(token: string, command: string, cwd: string, timeoutMs: number | null): Promise<ExecResult>;
+  /** Android only: kills a running localExec. */
+  localKill?(token: string): Promise<void>;
   generateKey(comment: string): Promise<GeneratedKey>;
   inspectKey(privateKey: string, passphrase: string | null): Promise<KeyInfo>;
   /** Android only: creates a FIDO key on the YubiKey plugged in over USB (progress: onSecurityKey, sessionId "generate"). */
