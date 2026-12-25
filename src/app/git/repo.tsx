@@ -1,7 +1,8 @@
 import { router } from 'expo-router';
 import { FolderGit2, Search } from 'lucide-react-native';
 import { useState } from 'react';
-import { ActivityIndicator, Pressable, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, Text, TextInput, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Button, Mono, s, Sheet, SheetHeader } from '@/components/ui';
 import { shPath } from '@/lib/git';
@@ -11,6 +12,7 @@ import { setRepo, useGit } from '@/store/git';
 import { C, mono } from '@/theme';
 
 export default function RepoSheet() {
+  const insets = useSafeAreaInsets();
   const server = useSession()?.server;
   const g = useGit();
   const [path, setPath] = useState(g?.repo ?? server?.path ?? '~');
@@ -38,7 +40,8 @@ export default function RepoSheet() {
   const input = { flex: 1, color: C.text, paddingVertical: 9, fontFamily: mono, fontSize: 13 } as const;
 
   return (
-    <Sheet contentContainerStyle={{ paddingBottom: 60 }} keyboardDismissMode="on-drag">
+    // Full-screen modal on Android (see _layout.tsx): keep the header clear of the status bar.
+    <Sheet contentContainerStyle={{ paddingTop: 20 + (Platform.OS === 'android' ? insets.top : 0), paddingBottom: 60 + insets.bottom }} keyboardDismissMode="on-drag">
       <SheetHeader title="Choisir un dépôt" subtitle={<Text style={s.muted}>{server?.name}</Text>} />
       <Text style={[s.section, { marginBottom: 8 }]}>CHEMIN DU DÉPÔT</Text>
       <View style={[s.row, { backgroundColor: C.surface2, borderRadius: 10, paddingHorizontal: 12, gap: 8 }]}>
