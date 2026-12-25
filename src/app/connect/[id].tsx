@@ -1,15 +1,15 @@
 import { router, useLocalSearchParams } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
-import { Check, KeyRound, ShieldQuestion, X } from 'lucide-react-native';
+import { Check, ShieldQuestion, X } from 'lucide-react-native';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, ScrollView, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { SecurityKeyPrompt } from '@/components/security-key-prompt';
 import { Button, Card, Dot, Mono, s, SectionLabel } from '@/components/ui';
 import { forgetKnownHost, getKnownHost, setKnownHost } from '@/lib/db';
 import { asSshError, credentialsFor, ssh, type SshError } from '@/lib/ssh';
 import type { Server } from '@/lib/types';
-import RelaySsh, { type SecurityKeyState } from 'relay-ssh';
 import { openSession } from '@/store/session';
 import { useServer, useServers } from '@/store/servers';
 import { C } from '@/theme';
@@ -23,7 +23,7 @@ const isPrivate = (host: string) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.
 function hints(err: SshError, sv: Server, hardwareKey: boolean): [string, string][] {
   switch (err.code) {
     case 'TIMEOUT':
-      if (hardwareKey && /YubiKey/.test(err.message)) return [[C.orange, 'Branche la YubiKey en USB-C et touche-la quand elle clignote.'], [C.dim, 'Accepte la demande d’accès USB d’Android si elle s’affiche.']];
+      if (hardwareKey && /YubiKey/.test(err.message)) return [[C.orange, 'Branche la YubiKey en USB-C, saisis son code PIN si demandé, puis touche-la quand elle clignote.'], [C.dim, 'Accepte la demande d’accès USB d’Android si elle s’affiche.']];
       return [
         ...(isPrivate(sv.host) ? ([[C.orange, 'Adresse privée : le VPN de l’équipe est-il actif ?']] as [string, string][]) : []),
         [C.dim, `Port ${sv.port} filtré par le pare-feu ?`],
@@ -66,7 +66,6 @@ export default function Connect() {
   const { setStatus, keys } = useServers();
   // FIDO keys (ssh-keygen -t ed25519-sk) sign on the YubiKey itself.
   const hardwareKey = server?.auth === 'key' && !!keys.find((k) => k.id === server.keyId)?.type.startsWith('sk-');
-  const [yubikey, setYubikey] = useState<SecurityKeyState | null>(null);
   const db = useSQLiteContext();
   const [step, setStep] = useState(0);
   const [error, setError] = useState<SshError | null>(null);
@@ -133,13 +132,6 @@ export default function Connect() {
       fail(e);
     }
   }
-
-  useEffect(() => {
-    const sub = RelaySsh?.addListener('onSecurityKey', (e) => {
-      if (e.sessionId === pending.current) setYubikey(e.state === 'done' ? null : e.state);
-    });
-    return () => sub?.remove();
-  }, []);
 
   useEffect(() => {
     alive.current = true;
@@ -255,14 +247,7 @@ export default function Connect() {
           );
         })}
       </Card>
-      {yubikey && (
-        <Card style={{ marginTop: 16, borderColor: C.orange + '66', backgroundColor: C.orangeBg }}>
-          <View style={[s.row, { gap: 10 }]}>
-            <KeyRound size={18} color={C.orange} />
-            <Text style={{ flex: 1, color: C.text }}>{yubikey === 'insert' ? 'Branche ta YubiKey en USB-C…' : 'Touche ta YubiKey pour confirmer'}</Text>
-          </View>
-        </Card>
-      )}
+      <SecurityKeyPrompt session={pending} />
       <Button
         title="Annuler"
         variant="ghost"

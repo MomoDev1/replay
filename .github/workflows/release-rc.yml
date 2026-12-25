@@ -1,4 +1,4 @@
-# Release candidate : push d'un tag rc.N → lint + typecheck → build Android (EAS, profil preview)
+# Release candidate : push d'un tag rc.N → lint + typecheck + tests → build Android (EAS, profil preview)
 # → GitHub pre-release avec l'APK attaché.
 #
 #   git tag rc.1 && git push origin rc.1
@@ -43,6 +43,9 @@ jobs:
 
       - name: Typecheck
         run: npx tsc --noEmit
+
+      - name: Tests
+        run: npm test -- --ci
 
       - name: Setup EAS
         uses: expo/expo-github-action@v8

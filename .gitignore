@@ -50,3 +50,9 @@ modules/*/android/build/
 modules/relay-ssh/ios-tests/.build/
 modules/relay-ssh/ios-tests/.sshtest/
 modules/relay-ssh/ios-tests/Package.resolved
+
+# relay-ssh android-tests (gradle run)
+modules/relay-ssh/android-tests/.gradle/
+modules/relay-ssh/android-tests/build/
+modules/relay-ssh/android-tests/.sshtest/
+modules/relay-ssh/android-tests/.sk-dummy/
