@@ -1,6 +1,6 @@
 {
   "name": "relay",
-  "version": "1.0.29",
+  "version": "1.0.30",
   "main": "expo-router/entry",
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",
