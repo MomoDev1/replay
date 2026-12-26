@@ -6,11 +6,11 @@ import RelaySsh from 'relay-ssh';
 
 import { LocalShell, utf8Decode } from '@/lib/local-shell';
 import { asSshError, SshError, utf8ToB64 } from '@/lib/ssh';
+import { ReplayBuffer, type ReplayEntry } from '@/lib/terminal-replay';
 import type { Server } from '@/lib/types';
 
 export type IdleTimeout = '5' | '15' | '60' | '240' | 'never';
 const IDLE_KEY = 'ssh.idleTimeout';
-const MAX_BUFFER = 256 * 1024;
 
 type Base = { id: string; open: boolean; closedReason: string | null };
 export type Session = Base & { kind: 'ssh'; server: Server; latencyMs: number };
@@ -27,7 +27,7 @@ type State = {
 };
 
 let state: State = { tabs: [], activeId: null, sshId: null };
-const buffers = new Map<string, { chunks: string[]; size: number }>();
+const buffers = new Map<string, ReplayBuffer>();
 const shells = new Map<string, LocalShell>();
 const idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const stateListeners = new Set<() => void>();
@@ -47,9 +47,7 @@ function updateTab(id: string, patch: Partial<Base>) {
 function push(id: string, b64: string) {
   const buf = buffers.get(id);
   if (!buf) return;
-  buf.chunks.push(b64);
-  buf.size += b64.length;
-  while (buf.size > MAX_BUFFER && buf.chunks.length > 1) buf.size -= buf.chunks.shift()!.length;
+  buf.push(b64);
   dataListeners.get(id)?.forEach((l) => l(b64));
 }
 
@@ -121,9 +119,10 @@ RelaySsh?.addListener('onClose', ({ sessionId, reason }) => {
 
 /** Called once the shell is started; opens a new terminal tab (or reuses the closed tab of the same server). */
 export function openSession(id: string, server: Server, latencyMs: number) {
-  const chunks = early.get(id) ?? [];
+  const buffer = new ReplayBuffer();
+  early.get(id)?.forEach((c) => buffer.push(c));
   early.delete(id);
-  buffers.set(id, { chunks, size: chunks.reduce((n, c) => n + c.length, 0) });
+  buffers.set(id, buffer);
   const tab: Session = { kind: 'ssh', id, server, latencyMs, open: true, closedReason: null };
   // "Reconnecter" from a closed tab: the new connection takes its place instead of piling up tabs.
   const stale = state.tabs.find((t) => t.kind === 'ssh' && !t.open && t.server.id === server.id);
@@ -141,7 +140,7 @@ let localCount = 0;
 /** Opens a terminal running on the device itself. Returns its id. */
 export function openLocalSession(replaceId?: string) {
   const id = `local-${Date.now().toString(36)}-${++localCount}`;
-  buffers.set(id, { chunks: [], size: 0 });
+  buffers.set(id, new ReplayBuffer());
   const shell = new LocalShell(
     (text) => push(id, utf8ToB64(text)),
     () => updateTab(id, { open: false, closedReason: 'Session locale terminée' }),
@@ -279,13 +278,16 @@ export async function exec(command: string, timeoutMs?: number) {
 export function resizeSession(cols: number, rows: number, id = state.activeId) {
   const tab = find(id);
   if (!tab?.open) return;
+  buffers.get(tab.id)?.resize(cols, rows);
   if (tab.kind === 'local') shells.get(tab.id)?.resize(cols);
   else RelaySsh?.resize(tab.id, cols, rows).catch(() => {});
 }
 
-/** Replays a tab's buffered output, then streams new chunks. Returns an unsubscribe function. */
+/** A tab's buffered output, for XTerm.replay. */
+export const getReplay = (id: string): ReplayEntry[] => buffers.get(id)?.snapshot() ?? [];
+
+/** Streams a tab's new output. Returns an unsubscribe function. */
 export function subscribeData(id: string, listener: (b64: string) => void) {
-  buffers.get(id)?.chunks.forEach(listener);
   let set = dataListeners.get(id);
   if (!set) dataListeners.set(id, (set = new Set()));
   set.add(listener);

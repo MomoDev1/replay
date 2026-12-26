@@ -5,6 +5,8 @@ import type { AuthOptions, ConnectOptions, ConnectResult, ExecResult, GeneratedK
 declare class RelaySshModule extends NativeModule<RelaySshModuleEvents> {
   connect(opts: ConnectOptions): Promise<ConnectResult>;
   authenticate(sessionId: string, opts: AuthOptions): Promise<void>;
+  /** LC_CTYPE sent by the next startShell; the server may ignore it (AcceptEnv). Absent on older builds. */
+  setShellLocale?(sessionId: string, locale: string): void;
   startShell(sessionId: string, cols: number, rows: number): Promise<void>;
   /** `data` is base64. */
   write(sessionId: string, data: string): Promise<void>;

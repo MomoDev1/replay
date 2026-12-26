@@ -8,6 +8,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { SecurityKeyPrompt } from '@/components/security-key-prompt';
 import { Button, Card, Dot, Mono, s, SectionLabel } from '@/components/ui';
 import { forgetKnownHost, getKnownHost, setKnownHost } from '@/lib/db';
+import { prepareUtf8Shell } from '@/lib/shell-locale';
 import { asSshError, credentialsFor, ssh, type SshError } from '@/lib/ssh';
 import type { Server } from '@/lib/types';
 import { openSession } from '@/store/session';
@@ -93,6 +94,8 @@ export default function Connect() {
     await ssh().authenticate(p.sessionId, await credentialsFor(server));
     if (!alive.current) return abort();
     setStep(3);
+    await prepareUtf8Shell(p.sessionId);
+    if (!alive.current) return abort();
     await ssh().startShell(p.sessionId, 80, 24);
     if (!alive.current) return abort();
     pending.current = null;

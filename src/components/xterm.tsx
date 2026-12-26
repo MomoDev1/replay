@@ -8,6 +8,8 @@ import { Terminal } from '@xterm/xterm';
 import { useDOMImperativeHandle, type DOMImperativeFactory, type DOMProps } from 'expo/dom';
 import { useEffect, useRef, type Ref } from 'react';
 
+import { replayInto, type ReplayEntry } from '@/lib/terminal-replay';
+
 type JSONValue = Parameters<DOMImperativeFactory[string]>[number];
 
 export interface XTermRef extends DOMImperativeFactory {
@@ -19,8 +21,8 @@ export interface XTermRef extends DOMImperativeFactory {
   /** paste(text: string): types text at the prompt like a clipboard paste (bracketed if the shell asked for it), without Enter. */
   paste: (...args: JSONValue[]) => void;
   focus: () => void;
-  /** Wipes the screen and scrollback for a new session, then reports the size so its PTY matches. */
-  clear: () => void;
+  /** replay(entries: ReplayEntry[]): shows a session from its buffered output, then reports the size so its PTY matches. */
+  replay: (...args: JSONValue[]) => void;
   /** setSelectMode(on: boolean): in selection mode one-finger drags select text instead of scrolling. */
   setSelectMode: (...args: JSONValue[]) => void;
   selectAll: () => void;
@@ -94,6 +96,8 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
   const ctrl = useRef(false);
   const selecting = useRef(false);
   const lastQuery = useRef('');
+  /** Replays in progress: the terminal then takes past sizes, which must not reach the PTY. */
+  const replaying = useRef(0);
 
   useDOMImperativeHandle(
     ref,
@@ -123,15 +127,20 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
       focus() {
         term.current?.focus();
       },
-      clear() {
+      replay(entries) {
         const t = term.current;
         if (!t) return;
-        t.reset();
         ctrl.current = false;
         selecting.current = false;
         lastQuery.current = '';
         search.current?.clearDecorations();
-        onResize(t.cols, t.rows);
+        replaying.current++;
+        replayInto(t, entries as ReplayEntry[], b64ToBytes, () => {
+          // Fitting before the flag drops keeps t.onResize quiet: the final size is reported once, below.
+          if (replaying.current === 1 && term.current === t) fitter.current?.fit();
+          replaying.current--;
+          if (!replaying.current && term.current === t) onResize(t.cols, t.rows);
+        });
       },
       setSelectMode(on) {
         selecting.current = on === true;
@@ -209,7 +218,9 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
       }
       onInput(bytesToB64(encoder.encode(data)));
     });
-    t.onResize(({ cols, rows }) => onResize(cols, rows));
+    t.onResize(({ cols, rows }) => {
+      if (!replaying.current) onResize(cols, rows);
+    });
     finder.onDidChangeResults(({ resultIndex, resultCount }) => onSearchResults(resultIndex, resultCount));
 
     const el = host.current!;
@@ -491,7 +502,8 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
     el.addEventListener('contextmenu', noMenu);
 
     const ro = new ResizeObserver(() => {
-      fit.fit();
+      // A replay fits the terminal itself when it ends.
+      if (!replaying.current) fit.fit();
       placeHandles();
     });
     ro.observe(el);
@@ -525,7 +537,7 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
     const t = term.current;
     if (!t || t.options.fontSize === fontSize) return;
     t.options.fontSize = fontSize;
-    fitter.current?.fit();
+    if (!replaying.current) fitter.current?.fit();
   }, [fontSize]);
 
   return (

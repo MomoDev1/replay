@@ -11,7 +11,7 @@ import { useTablet } from '@/hooks/use-tablet';
 import { termFont, usePrefs } from '@/store/prefs';
 import { TabletKeyBar, TabletTerminalShell } from '@/tablet/terminal';
 import XTerm, { type XTermRef } from '@/components/xterm';
-import { closeSession, getActiveId, openLocalSession, pasteText, removeTab, resizeSession, sendB64, sendText, setActiveTab, setPasteHandler, subscribeData, useSession, useTerminals, type Terminal } from '@/store/session';
+import { closeSession, getActiveId, getReplay, openLocalSession, pasteText, removeTab, resizeSession, sendB64, sendText, setActiveTab, setPasteHandler, subscribeData, useSession, useTerminals, type Terminal } from '@/store/session';
 import { C, mono } from '@/theme';
 
 const TERM_BG = '#08090B';
@@ -106,6 +106,7 @@ export function TerminalView() {
   function attach(id: string | null) {
     shown.current = id;
     unsub.current?.();
+    if (id) term.current?.replay(getReplay(id));
     unsub.current = id ? subscribeData(id, (b64) => term.current?.write(b64)) : null;
   }
 
@@ -121,7 +122,6 @@ export function TerminalView() {
       return;
     }
     if (shown.current === null || shown.current === sessionId) return;
-    term.current?.clear();
     setCtrl(false);
     setSelecting(false);
     setSelection('');

@@ -51,6 +51,11 @@ public class RelaySshModule: Module {
       }
     }
 
+    // LC_CTYPE for the next startShell.
+    Function("setShellLocale") { (id: String, locale: String) in
+      self.core.setShellLocale(id, locale: locale)
+    }
+
     AsyncFunction("startShell") { (id: String, cols: Int, rows: Int) async throws in
       try await bridged { try await self.core.startShell(id, cols: cols, rows: rows) }
     }

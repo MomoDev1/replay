@@ -159,6 +159,11 @@ final class SshCore: @unchecked Sendable {
 
   // MARK: Shell
 
+  /// LC_CTYPE for the next startShell.
+  func setShellLocale(_ id: String, locale: String) {
+    try? conn(id).setLocale(locale)
+  }
+
   func startShell(_ id: String, cols: Int, rows: Int) async throws {
     let c = try conn(id)
     let ready = c.channel.eventLoop.makePromise(of: Void.self)
@@ -181,6 +186,10 @@ final class SshCore: @unchecked Sendable {
       terminalPixelHeight: 0,
       terminalModes: SSHTerminalModes([:])
     ), promise: nil)
+    if let locale = c.locale {
+      // No reply wanted: ShellHandler takes the first one as the answer to the shell request.
+      shell.triggerUserOutboundEvent(SSHChannelRequestEvent.EnvironmentRequest(wantReply: false, name: "LC_CTYPE", value: locale), promise: nil)
+    }
     shell.triggerUserOutboundEvent(SSHChannelRequestEvent.ShellRequest(wantReply: true), promise: nil)
     do {
       try await ready.futureResult.get()
@@ -337,6 +346,7 @@ private final class Connection: @unchecked Sendable {
   let watcher: ConnectionWatcher
   private let lock = NSLock()
   private var _shell: Channel?
+  private var _locale: String?
 
   init(channel: Channel, auth: DeferredAuth, watcher: ConnectionWatcher) {
     self.channel = channel
@@ -348,6 +358,18 @@ private final class Connection: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return _shell
+  }
+
+  var locale: String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return _locale
+  }
+
+  func setLocale(_ locale: String) {
+    lock.lock()
+    _locale = locale
+    lock.unlock()
   }
 
   func setShell(_ c: Channel) {

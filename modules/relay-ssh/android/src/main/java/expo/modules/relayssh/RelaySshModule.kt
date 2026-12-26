@@ -63,6 +63,9 @@ private class Conn(val client: SSHClient) {
   var session: Session? = null
   @Volatile var shell: Session.Shell? = null
 
+  /** LC_CTYPE for the shell; null = the server's own. */
+  @Volatile var locale: String? = null
+
   /** Last keystroke, output or command, for the idle timeout. */
   @Volatile var lastActivity = SystemClock.elapsedRealtime()
   fun touch() { lastActivity = SystemClock.elapsedRealtime() }
@@ -256,11 +259,19 @@ class RelaySshModule : Module() {
       idleTimeoutMs = (minutes ?: 0) * 60_000L
     }
 
+    // LC_CTYPE for the next startShell.
+    Function("setShellLocale") { id: String, locale: String ->
+      conn(id).locale = locale
+      Unit
+    }
+
     AsyncFunction("startShell") Coroutine { id: String, cols: Int, rows: Int ->
       withContext(Dispatchers.IO) {
         val c = conn(id)
         val session = c.client.startSession()
         session.allocatePTY("xterm-256color", cols, rows, 0, 0, emptyMap())
+        // Servers refuse variables missing from their AcceptEnv: the shell then keeps the server's locale.
+        c.locale?.let { runCatching { session.setEnvVar("LC_CTYPE", it) } }
         val shell = session.startShell()
         c.session = session
         c.shell = shell
