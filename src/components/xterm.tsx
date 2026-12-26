@@ -8,6 +8,7 @@ import { Terminal } from '@xterm/xterm';
 import { useDOMImperativeHandle, type DOMImperativeFactory, type DOMProps } from 'expo/dom';
 import { useEffect, useRef, type Ref } from 'react';
 
+import { attachAndroidInput } from '@/lib/android-input';
 import { replayInto, type ReplayEntry } from '@/lib/terminal-replay';
 
 type JSONValue = Parameters<DOMImperativeFactory[string]>[number];
@@ -94,10 +95,28 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
   const search = useRef<SearchAddon | null>(null);
   const fitter = useRef<FitAddon | null>(null);
   const ctrl = useRef(false);
+  /** Android only: turns the keyboard's edits into keystrokes. */
+  const keyboard = useRef<ReturnType<typeof attachAndroidInput> | null>(null);
   const selecting = useRef(false);
   const lastQuery = useRef('');
   /** Replays in progress: the terminal then takes past sizes, which must not reach the PTY. */
   const replaying = useRef(0);
+
+  function pasteText(str: string) {
+    const t = term.current;
+    if (!t) return;
+    // A latched Ctrl must not turn a one-character paste into a control code.
+    ctrl.current = false;
+    keyboard.current?.reset();
+    if (!t.modes.bracketedPasteMode && t.buffer.active.type === 'normal' && /[\r\n]/.test(str)) {
+      // Shell without bracketed paste (bash < 5.1, sh): a newline would submit the line. ^V before it
+      // (readline quoted-insert / tty lnext) inserts it literally, so nothing runs until Enter.
+      onInput(bytesToB64(encoder.encode(str.replace(/\r\n|\r|\n/g, '\x16\n'))));
+    } else {
+      t.paste(str);
+    }
+    t.focus();
+  }
 
   useDOMImperativeHandle(
     ref,
@@ -107,30 +126,22 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
       },
       setCtrl(on) {
         ctrl.current = on === true;
+        keyboard.current?.reset();
         term.current?.focus();
       },
       paste(text) {
-        const t = term.current;
-        if (!t) return;
-        // A latched Ctrl must not turn a one-character paste into a control code.
-        ctrl.current = false;
-        const str = text as string;
-        if (!t.modes.bracketedPasteMode && t.buffer.active.type === 'normal' && /[\r\n]/.test(str)) {
-          // Shell without bracketed paste (bash < 5.1, sh): a newline would submit the line. ^V before it
-          // (readline quoted-insert / tty lnext) inserts it literally, so nothing runs until Enter.
-          onInput(bytesToB64(encoder.encode(str.replace(/\r\n|\r|\n/g, '\x16\n'))));
-        } else {
-          t.paste(str);
-        }
-        t.focus();
+        pasteText(text as string);
       },
       focus() {
+        // Called after a key of the key bar: the prompt no longer matches what the keyboard typed.
+        keyboard.current?.reset();
         term.current?.focus();
       },
       replay(entries) {
         const t = term.current;
         if (!t) return;
         ctrl.current = false;
+        keyboard.current?.reset();
         selecting.current = false;
         lastQuery.current = '';
         search.current?.clearDecorations();
@@ -205,6 +216,7 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
     term.current = t;
     search.current = finder;
     fitter.current = fit;
+    if (/Android/i.test(navigator.userAgent)) keyboard.current = attachAndroidInput(host.current!, t, pasteText);
 
     t.onData((data) => {
       // iOS smart punctuation also applies to the WebView's input: a typed ' or " arrives curly and the
@@ -215,6 +227,8 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
         ctrl.current = false;
         onCtrlConsumed();
         data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 0x1f);
+        // The letter is in the keyboard's text but not at the prompt.
+        keyboard.current?.reset();
       }
       onInput(bytesToB64(encoder.encode(data)));
     });
@@ -513,6 +527,8 @@ export default function XTerm({ ref, background, foreground, cursor, accent, mat
 
     return () => {
       ro.disconnect();
+      keyboard.current?.dispose();
+      keyboard.current = null;
       sgrOn.dispose();
       sgrOff.dispose();
       cancelLongPress();
